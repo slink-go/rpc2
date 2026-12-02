@@ -3,7 +3,10 @@
 
 package rpc2
 
-import "encoding/gob"
+import (
+	"encoding/gob"
+	"errors"
+)
 
 type CallError struct {
 	Message string
@@ -20,3 +23,7 @@ func (e *CallError) Error() string {
 func init() {
 	gob.Register(CallError{})
 }
+
+// ErrServerBusy возвращается клиенту, когда сервер исчерпал лимит
+// одновременных запросов (см. ServerWithMaxInflight).
+var ErrServerBusy = errors.New("rpc2 server: too many in-flight requests")
