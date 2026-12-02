@@ -128,6 +128,16 @@ func (c *PooledRpcClient) callOnce(ctx context.Context, method string, args inte
 		return err
 	}
 
+	// Клиентские middleware (авторизация, трейсинг) применяются к контексту
+	// вызова так же, как в CustomRpcClient.Call.
+	for _, mw := range c.opts.Middlewares {
+		ctx = mw(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		c.release(pc)
+		return err
+	}
+
 	callErr := pc.rpcClient.Call(ctx, method, args, reply)
 
 	if callErr == nil {

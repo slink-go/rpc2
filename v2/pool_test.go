@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,5 +215,32 @@ func TestRetryPredicates(t *testing.T) {
 	}
 	if isRetryable(rpc.ServerError("business")) {
 		t.Fatal("серверная ошибка не должна ретраиться")
+	}
+}
+
+// Клиентские middleware применяются к контексту каждого вызова.
+func TestPoolAppliesMiddlewares(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startServer(t, ctx, 12360, nil)
+
+	var calls int32
+	mw := func(c context.Context) context.Context {
+		atomic.AddInt32(&calls, 1)
+		return c
+	}
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 12360, nil, PoolOptions{
+		MaxConns:     1,
+		MaxIdleConns: 1,
+		Middlewares:  []ClientContextMiddleware{mw},
+	})
+	require.NoError(t, err)
+	defer func() { _ = pool.Close() }()
+
+	var msg string
+	require.NoError(t, pool.Call(context.Background(), "TestServer.Hello", "x", &msg))
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("middleware calls = %d, want 1", got)
 	}
 }
