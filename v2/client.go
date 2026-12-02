@@ -15,12 +15,16 @@ import (
 	"time"
 )
 
+// defaultClientDialTimeout — сколько ждать TCP-соединения по умолчанию.
+const defaultClientDialTimeout = 5 * time.Second
+
 type CustomRpcClient struct {
 	address     string
 	port        int
 	cryptoKey   []byte
 	middlewares []ClientContextMiddleware
 	logger      logging.Logger
+	dialTimeout time.Duration
 
 	mu sync.Mutex
 	cl *rpc.Client
@@ -28,9 +32,10 @@ type CustomRpcClient struct {
 
 func NewRpcClient(opts ...ClientOption) *CustomRpcClient {
 	client := &CustomRpcClient{
-		logger:  logging.GetLogger("rpc-client"),
-		port:    2233,
-		address: "127.0.0.1",
+		logger:      logging.GetLogger("rpc-client"),
+		port:        2233,
+		address:     "127.0.0.1",
+		dialTimeout: defaultClientDialTimeout,
 	}
 	for _, opt := range opts {
 		opt(client)
@@ -52,9 +57,12 @@ func (c *CustomRpcClient) Call(ctx context.Context, method string, args any, rep
 	}
 
 	if err = cl.Call(ctx, method, args, reply); err != nil {
-		// Бизнес-ошибки сервисы возвращают в теле ответа. Любая ошибка
-		// транспорта означает, что состояние соединения не определено:
-		// сбрасываем его, следующий вызов переподключится.
+		// Серверные ошибки и отмена контекста соединение не ломают: сбрасываем
+		// его только на транспортных ошибках, иначе один отменённый вызов
+		// рвёт соединение со всеми параллельными вызовами.
+		if keepConnection(err) {
+			return err
+		}
 		c.logger.Warning("rpc client %s:%d: resetting connection after %s: %v", c.address, c.port, method, err)
 		c.invalidate()
 		return err
@@ -83,7 +91,12 @@ func (c *CustomRpcClient) getClient(ctx context.Context) (*rpc.Client, error) {
 		return c.cl, nil
 	}
 
-	conn, err := (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext(ctx, tcp, net.JoinHostPort(c.address, strconv.Itoa(c.port)))
+	timeout := c.dialTimeout
+	if timeout <= 0 {
+		timeout = defaultClientDialTimeout
+	}
+	conn, err := (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).
+		DialContext(ctx, tcp, net.JoinHostPort(c.address, strconv.Itoa(c.port)))
 	if err != nil {
 		return nil, err
 	}

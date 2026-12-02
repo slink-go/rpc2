@@ -68,9 +68,9 @@ func startResetEnv(t *testing.T) (*resetProbe, *tcpProxy, *CustomRpcClient) {
 	return probe, proxy, client
 }
 
-// Ошибка вызова (rpc.ServerError) считается инфраструктурной: соединение
-// сбрасывается, следующий вызов идёт по новому соединению.
-func TestCallResetsConnectionOnServerError(t *testing.T) {
+// Ошибка вызова (rpc.ServerError) — это ответ сервера, соединение остаётся
+// рабочим: клиент не должен переподключаться из-за неё.
+func TestCallKeepsConnectionOnServerError(t *testing.T) {
 	probe, proxy, client := startResetEnv(t)
 	ctx := context.Background()
 
@@ -84,7 +84,7 @@ func TestCallResetsConnectionOnServerError(t *testing.T) {
 	probe.fail.Store(false)
 	require.NoError(t, client.Call(ctx, "Probe.Ping", "ok", &out))
 	assert.Equal(t, "ok", out)
-	assert.EqualValues(t, 2, proxy.totalConns(), "клиент обязан переподключиться")
+	assert.EqualValues(t, 1, proxy.totalConns(), "серверная ошибка не должна переподключать")
 }
 
 // Бизнес-ошибка в теле ответа не рвёт соединение.

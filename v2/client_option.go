@@ -5,6 +5,8 @@ package rpc2
 
 import (
 	"context"
+	"time"
+
 	"go.slink.ws/logging"
 )
 
@@ -31,6 +33,14 @@ func ClientWithPort(value int) ClientOption {
 func ClientWithLogger(value logging.Logger) ClientOption {
 	return func(s *CustomRpcClient) {
 		s.logger = value
+	}
+}
+
+// ClientWithDialTimeout задаёт таймаут установления TCP-соединения.
+// Нулевое значение оставляет дефолт (5s).
+func ClientWithDialTimeout(value time.Duration) ClientOption {
+	return func(c *CustomRpcClient) {
+		c.dialTimeout = value
 	}
 }
 

@@ -40,7 +40,7 @@ func TestPoolReusesConnectionOnSuccess(t *testing.T) {
 	}
 }
 
-func TestPoolEvictsOnWireError(t *testing.T) {
+func TestPoolKeepsConnectionOnServerError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	startServer(t, ctx, 12351, nil)
@@ -49,21 +49,97 @@ func TestPoolEvictsOnWireError(t *testing.T) {
 	requireNoErr(t, err)
 	defer pool.Close()
 
-	// Несуществующий метод → rpc.ServerError → соединение должно быть evict'нуто.
+	// Несуществующий метод → rpc.ServerError. Это ответ сервера, соединение
+	// остаётся рабочим: пул не должен его выбрасывать.
 	var msg string
 	if err := pool.Call(ctx, "TestServer.NoSuchMethod", "x", &msg); err == nil {
 		t.Fatal("expected error for unknown method")
 	}
-	if s := pool.Stats(); s.Discards != 1 {
-		t.Fatalf("discards = %d, want 1 (evict on wire error)", s.Discards)
+	if s := pool.Stats(); s.Discards != 0 {
+		t.Fatalf("discards = %d, want 0 (server error keeps connection)", s.Discards)
 	}
 
-	// После evict следующий успешный вызов должен dial заново (total==2).
+	// Следующий вызов должен переиспользовать то же соединение (total==1).
 	if err := pool.Call(ctx, "TestServer.Hello", "c", &msg); err != nil {
-		t.Fatalf("call after evict: %v", err)
+		t.Fatalf("call after server error: %v", err)
 	}
-	if s := pool.Stats(); s.Total != 2 {
-		t.Fatalf("total = %d, want 2 (re-dial after evict)", s.Total)
+	if s := pool.Stats(); s.Total != 1 {
+		t.Fatalf("total = %d, want 1 (reuse after server error)", s.Total)
+	}
+}
+
+func TestPoolCancelDoesNotDiscardConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startServer(t, ctx, 12358, nil)
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 12358, nil, PoolOptions{
+		MaxConns:     1,
+		MaxIdleConns: 1,
+	})
+	requireNoErr(t, err)
+	defer pool.Close()
+
+	// Первый вызов блокируется на сервере и отменяется клиентом.
+	callCtx, callCancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		var msg string
+		done <- pool.Call(callCtx, "TestServer.Sleep", time.Minute, &msg)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	callCancel()
+	if err := <-done; err == nil {
+		t.Fatal("expected context cancellation")
+	}
+
+	if s := pool.Stats(); s.Discards != 0 {
+		t.Fatalf("discards = %d, want 0 (cancellation keeps connection)", s.Discards)
+	}
+
+	// Соединение переиспользуется вторым вызовом.
+	var msg string
+	if err := pool.Call(ctx, "TestServer.Hello", "after-cancel", &msg); err != nil {
+		t.Fatalf("call after cancel: %v", err)
+	}
+	if s := pool.Stats(); s.Total != 1 {
+		t.Fatalf("total = %d, want 1 (reuse after cancellation)", s.Total)
+	}
+}
+
+func TestPoolDialBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Порт, который никто не слушает.
+	pool, err := NewPooledRpcClient("127.0.0.1", 1, nil, PoolOptions{
+		MaxConns:       1,
+		MaxIdleConns:   1,
+		DialTimeout:    100 * time.Millisecond,
+		DialBackoff:    5 * time.Second,
+		DialBackoffMax: 5 * time.Second,
+	})
+	requireNoErr(t, err)
+	defer pool.Close()
+
+	var msg string
+	if err := pool.Call(ctx, "TestServer.Hello", "a", &msg); err == nil {
+		t.Fatal("expected dial error")
+	}
+	start := time.Now()
+	err = pool.Call(ctx, "TestServer.Hello", "b", &msg)
+	if err == nil {
+		t.Fatal("expected backoff error")
+	}
+	if !errors.Is(err, ErrDialBackoff) {
+		t.Fatalf("error = %v, want ErrDialBackoff", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("backoff call took %s, want fast fail", elapsed)
+	}
+	if s := pool.Stats(); s.Dials != 1 {
+		t.Fatalf("dials = %d, want 1 (no dial inside backoff window)", s.Dials)
 	}
 }
 

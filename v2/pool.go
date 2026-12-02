@@ -9,6 +9,7 @@ import (
 	"go.slink.ws/rpc"
 	"go.slink.ws/rpc2/v2/codec"
 	"io"
+	"math/rand"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -18,12 +19,13 @@ import (
 // PooledRpcClient — opt-in пул соединений для JRPC (arch §11.2, D-03).
 // Существующий CustomRpcClient не изменяется: пул добавляется отдельно.
 //
-// Инвариант переиспользования (codemem #341): rpc.Client.Call возвращает nil
-// при прикладных ошибках rpc2 (rs.Error/StatusApplicationError закодированы в
-// body и декодируются в reply), но возвращает не-nil при wire/protocol-ошибках,
-// включая rpc.ServerError, который ломает input loop и соединение. Поэтому:
-//   - Call()==nil  → соединение здорово, возвращаем в idle-пул;
-//   - Call()!=nil  → соединение повреждено, закрываем и НЕ возвращаем в пул.
+// Инвариант переиспользования: rpc.Client.Call возвращает nil при прикладных
+// ошибках rpc2 (rs.Error/StatusApplicationError закодированы в body), и не-nil
+// при ошибках транспорта, отмене контекста и серверных ошибках. Соединение
+// повреждено только в первом случае:
+//   - Call()==nil                         → соединение здорово, в idle-пул;
+//   - отмена контекста или rpc.ServerError → соединение здорово, в idle-пул;
+//   - прочие ошибки (net/io/EAGAIN/...)    → закрываем и НЕ возвращаем в пул.
 type PooledRpcClient struct {
 	address   string
 	port      int
@@ -32,6 +34,14 @@ type PooledRpcClient struct {
 	logger    logging.Logger
 
 	sem chan struct{}
+
+	// dialSem сериализует dial'ы, чтобы после падения бэкенда не открывать
+	// лавину соединений; nextDial — момент, раньше которого dial не пробуем.
+	dialSem      chan struct{}
+	dialMu       sync.Mutex
+	nextDial     time.Time
+	dialFailures int
+	lastDialErr  error
 
 	mu       sync.Mutex
 	idle     []*poolConn
@@ -84,6 +94,7 @@ func NewPooledRpcClient(address string, port int, cryptoKey []byte, opts ...Pool
 		opts:      valid,
 		logger:    logging.GetLogger("rpc2-pool"),
 		sem:       make(chan struct{}, valid.MaxConns),
+		dialSem:   make(chan struct{}, 1),
 	}, nil
 }
 
@@ -112,10 +123,16 @@ func (c *PooledRpcClient) callWithRetry(ctx context.Context, method string, args
 		if attempt >= c.opts.Retries || !retryable(err) {
 			return err
 		}
+		// Ретрай не должен упираться в окно dial-backoff'а: если бэкенд
+		// недавно падал, ждём до конца окна, а не получаем ErrDialBackoff.
+		wait := retryBackoff(attempt + 1)
+		if cd := c.dialCooldown(); cd > wait {
+			wait = cd
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(retryBackoff(attempt + 1)):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -138,15 +155,27 @@ func (c *PooledRpcClient) callOnce(ctx context.Context, method string, args inte
 		return err
 	}
 
+	started := time.Now()
 	callErr := pc.rpcClient.Call(ctx, method, args, reply)
-
+	// rpc.Client при отмене контекста шлёт __goRPC__.Cancel и возвращает
+	// результат этого вызова (обычно nil), поэтому успешный ответ сверяем с
+	// состоянием контекста: отменённый вызов не должен выглядеть успешным.
 	if callErr == nil {
-		c.release(pc)
-		return nil
+		if errCtx := ctx.Err(); errCtx != nil {
+			callErr = errCtx
+		}
+	}
+	if c.opts.Observer != nil {
+		c.opts.Observer.OnCall(method, time.Since(started), callErr)
 	}
 
-	// Соединение повреждено (protocol/context/ServerError): закрываем, не
-	// возвращаем в idle.
+	if callErr == nil || keepConnection(callErr) {
+		c.release(pc)
+		return callErr
+	}
+
+	// Соединение повреждено на уровне транспорта: закрываем, не возвращаем
+	// в idle. Отмена контекста и серверные ошибки сюда не попадают.
 	c.discard(pc)
 	return callErr
 }
@@ -205,9 +234,14 @@ func (c *PooledRpcClient) acquire(ctx context.Context) (*poolConn, error) {
 		return nil, ErrPoolClosed
 	}
 
-	// 3. Dial. Успешное соединение удерживает слот sem.
+	// 3. Dial под гейтом backoff'а. Успешное соединение удерживает слот sem.
+	if err := c.beginDial(ctx); err != nil {
+		<-c.sem
+		return nil, err
+	}
 	atomic.AddInt32(&c.dials, 1)
 	pc, err := c.dial(ctx)
+	c.endDial(err)
 	if err != nil {
 		<-c.sem
 		atomic.AddInt32(&c.errors, 1)
@@ -334,6 +368,84 @@ func (pc *poolConn) close() error {
 // ErrPoolClosed возвращается при acquire после Close.
 var ErrPoolClosed = errors.New("rpc2 pool: closed")
 
+// keepConnection сообщает, что соединение осталось рабочим: отмена контекста
+// и серверные ошибки (rpc.ServerError) не ломают input loop rpc.Client.
+func keepConnection(err error) bool {
+	if err == nil {
+		return true
+	}
+	var serverErr rpc.ServerError
+	if errors.As(err, &serverErr) {
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// ErrDialBackoff — бэкенд недавно не отвечал, повторный dial отложен.
+var ErrDialBackoff = errors.New("rpc2 pool: dial backoff")
+
+// beginDial занимает единственный слот dial'а и проверяет окно backoff'а.
+// Успешный возврат означает, что слот занят и его нужно освободить endDial.
+func (c *PooledRpcClient) beginDial(ctx context.Context) error {
+	select {
+	case c.dialSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	c.dialMu.Lock()
+	wait := time.Until(c.nextDial)
+	last := c.lastDialErr
+	c.dialMu.Unlock()
+	if wait > 0 {
+		<-c.dialSem
+		if last != nil {
+			return fmt.Errorf("%w (retry in %s): %v", ErrDialBackoff, wait.Round(time.Millisecond), last)
+		}
+		return ErrDialBackoff
+	}
+	return nil
+}
+
+// endDial освобождает слот dial'а и обновляет окно backoff'а: успех сбрасывает
+// его, ошибка удваивает паузу до DialBackoffMax с джиттером ±20%.
+func (c *PooledRpcClient) endDial(err error) {
+	c.dialMu.Lock()
+	if err == nil {
+		c.dialFailures = 0
+		c.lastDialErr = nil
+		c.nextDial = time.Time{}
+	} else {
+		c.dialFailures++
+		backoff := c.opts.DialBackoff
+		for i := 1; i < c.dialFailures && backoff < c.opts.DialBackoffMax; i++ {
+			backoff *= 2
+		}
+		if backoff > c.opts.DialBackoffMax {
+			backoff = c.opts.DialBackoffMax
+		}
+		c.nextDial = time.Now().Add(jitter(backoff))
+		c.lastDialErr = err
+	}
+	c.dialMu.Unlock()
+	<-c.dialSem
+}
+
+// dialCooldown возвращает остаток окна backoff'а (0, если dial разрешён).
+func (c *PooledRpcClient) dialCooldown() time.Duration {
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+	if d := time.Until(c.nextDial); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// jitter разбрасывает паузу на ±20%, чтобы клиенты не били синхронно.
+func jitter(d time.Duration) time.Duration {
+	delta := float64(d) * 0.2
+	return d + time.Duration((rand.Float64()*2-1)*delta)
+}
+
 // retryBackoff — пауза перед повтором: 50ms, 100ms, 200ms ... до 2s.
 func retryBackoff(attempt int) time.Duration {
 	d := 50 * (1 << attempt)
@@ -347,6 +459,9 @@ func retryBackoff(attempt int) time.Duration {
 // rpc.ErrShutdown из send(), когда соединение уже мертво. Повтор такого
 // вызова не может задублировать запись.
 func notSent(err error) bool {
+	if errors.Is(err, ErrDialBackoff) {
+		return true
+	}
 	return errors.Is(err, rpc.ErrShutdown)
 }
 
