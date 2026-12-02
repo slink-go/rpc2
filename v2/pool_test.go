@@ -3,10 +3,14 @@ package rpc2
 import (
 	"context"
 	"errors"
+	"io"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.slink.ws/rpc"
 )
 
 func TestPoolReusesConnectionOnSuccess(t *testing.T) {
@@ -138,5 +142,77 @@ func requireNoErr(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// Пул без Retries: ошибка соединения возвращается сразу, без повторов.
+func TestPoolNoRetryByDefault(t *testing.T) {
+	t.Parallel()
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 1, nil) // порт 1 закрыт
+	require.NoError(t, err)
+	defer func() { _ = pool.Close() }()
+
+	var msg string
+	if err := pool.Call(context.Background(), "TestServer.Hello", "x", &msg); err == nil {
+		t.Fatal("expected error on closed port")
+	}
+	if got := pool.Stats().Dials; got != 1 {
+		t.Fatalf("dials = %d, want 1 (no retry by default)", got)
+	}
+}
+
+// CallRead с Retries повторяет сетевую ошибку: попыток = Retries+1.
+func TestPoolCallReadRetries(t *testing.T) {
+	t.Parallel()
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 1, nil, PoolOptions{Retries: 2})
+	require.NoError(t, err)
+	defer func() { _ = pool.Close() }()
+
+	var msg string
+	if err := pool.CallRead(context.Background(), "TestServer.Hello", "x", &msg); err == nil {
+		t.Fatal("expected error on closed port")
+	}
+	if got := pool.Stats().Dials; got != 3 {
+		t.Fatalf("dials = %d, want 3 (1 attempt + 2 retries)", got)
+	}
+}
+
+// Call не повторяет ошибку доставки: соединение не установилось, но и не
+// «мертво» с точки зрения rpc.Client — повтор не гарантированно безопасен.
+func TestPoolCallDoesNotRetryDialError(t *testing.T) {
+	t.Parallel()
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 1, nil, PoolOptions{Retries: 3})
+	require.NoError(t, err)
+	defer func() { _ = pool.Close() }()
+
+	var msg string
+	if err := pool.Call(context.Background(), "TestServer.Hello", "x", &msg); err == nil {
+		t.Fatal("expected error on closed port")
+	}
+	if got := pool.Stats().Dials; got != 1 {
+		t.Fatalf("dials = %d, want 1", got)
+	}
+}
+
+func TestRetryPredicates(t *testing.T) {
+	t.Parallel()
+
+	if !notSent(rpc.ErrShutdown) {
+		t.Fatal("notSent должен считать rpc.ErrShutdown безопасным для повтора")
+	}
+	if notSent(errors.New("boom")) {
+		t.Fatal("notSent не должен реагировать на произвольную ошибку")
+	}
+	if !isRetryable(rpc.ErrShutdown) {
+		t.Fatal("isRetryable должен ретраить rpc.ErrShutdown")
+	}
+	if !isRetryable(io.EOF) {
+		t.Fatal("isRetryable должен ретраить io.EOF")
+	}
+	if isRetryable(rpc.ServerError("business")) {
+		t.Fatal("серверная ошибка не должна ретраиться")
 	}
 }

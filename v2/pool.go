@@ -8,6 +8,7 @@ import (
 	"go.slink.ws/logging"
 	"go.slink.ws/rpc"
 	"go.slink.ws/rpc2/v2/codec"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -86,8 +87,42 @@ func NewPooledRpcClient(address string, port int, cryptoKey []byte, opts ...Pool
 	}, nil
 }
 
-// Call выполняет RPC через пул. После возврата проверяет состояние соединения.
+// Call выполняет RPC через пул.
+//
+// Если в PoolOptions заданы Retries, вызов повторяется только тогда, когда
+// запрос заведомо не ушёл в сеть (rpc.ErrShutdown): повтор такого вызова
+// безопасен и для write-методов. Прочие ошибки возвращаются сразу — запрос
+// мог быть доставлен.
 func (c *PooledRpcClient) Call(ctx context.Context, method string, args interface{}, reply interface{}) error {
+	return c.callWithRetry(ctx, method, args, reply, notSent)
+}
+
+// CallRead — вызов идемпотентного чтения: допускает более широкий набор
+// сетевых ошибок (обрыв, EOF), потому что повтор чтения безопасен.
+func (c *PooledRpcClient) CallRead(ctx context.Context, method string, args interface{}, reply interface{}) error {
+	return c.callWithRetry(ctx, method, args, reply, isRetryable)
+}
+
+func (c *PooledRpcClient) callWithRetry(ctx context.Context, method string, args interface{}, reply interface{}, retryable func(error) bool) error {
+	for attempt := 0; ; attempt++ {
+		err := c.callOnce(ctx, method, args, reply)
+		if err == nil {
+			return nil
+		}
+		if attempt >= c.opts.Retries || !retryable(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(retryBackoff(attempt + 1)):
+		}
+	}
+}
+
+// callOnce — один вызов на одном соединении. После возврата проверяет
+// состояние соединения и либо возвращает его в пул, либо уничтожает.
+func (c *PooledRpcClient) callOnce(ctx context.Context, method string, args interface{}, reply interface{}) error {
 	pc, err := c.acquire(ctx)
 	if err != nil {
 		return err
@@ -101,7 +136,7 @@ func (c *PooledRpcClient) Call(ctx context.Context, method string, args interfac
 	}
 
 	// Соединение повреждено (protocol/context/ServerError): закрываем, не
-	// возвращаем в idle. Никогда не повторяем Call (D-13).
+	// возвращаем в idle.
 	c.discard(pc)
 	return callErr
 }
@@ -288,3 +323,38 @@ func (pc *poolConn) close() error {
 
 // ErrPoolClosed возвращается при acquire после Close.
 var ErrPoolClosed = errors.New("rpc2 pool: closed")
+
+// retryBackoff — пауза перед повтором: 50ms, 100ms, 200ms ... до 2s.
+func retryBackoff(attempt int) time.Duration {
+	d := 50 * (1 << attempt)
+	if d > 2000 {
+		d = 2000
+	}
+	return time.Duration(d) * time.Millisecond
+}
+
+// notSent сообщает, что запрос не ушёл в сеть: rpc.Client возвращает
+// rpc.ErrShutdown из send(), когда соединение уже мертво. Повтор такого
+// вызова не может задублировать запись.
+func notSent(err error) bool {
+	return errors.Is(err, rpc.ErrShutdown)
+}
+
+// isRetryable — расширенный набор ошибок для идемпотентных чтений:
+// серверная бизнес-ошибка не ретраится, сетевые — ретраятся.
+func isRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se rpc.ServerError
+	if errors.As(err, &se) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, rpc.ErrShutdown) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}

@@ -18,6 +18,10 @@ type PoolOptions struct {
 	MaxIdleTime time.Duration
 	// DialTimeout — таймаут установления TCP-соединения.
 	DialTimeout time.Duration
+	// Retries — сколько раз повторить вызов при сетевой ошибке (0 — не повторять).
+	// Call повторяет только заведомо не отправленные вызовы (rpc.ErrShutdown),
+	// CallRead — шире: любой сетевой обрыв, потому что чтение идемпотентно.
+	Retries int
 }
 
 // DefaultPoolOptions возвращает дефолтные значения (архитектурный стартовый
