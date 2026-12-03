@@ -368,3 +368,42 @@ func TestPoolExpiredIdleKeepsSlotAccounting(t *testing.T) {
 			got, idle+active, idle, active)
 	}
 }
+
+// TestPoolWaitersReuseReturnedConnections checks that callers above MaxConns
+// get a connection as soon as one is returned to the idle pool: they used to
+// wait on the dial semaphore until an idle connection expired, so a burst of
+// near-identical calls sat for the whole idle timeout with free connections.
+func TestPoolWaitersReuseReturnedConnections(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startServer(t, ctx, 12359, nil)
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 12359, nil, PoolOptions{
+		MaxConns:     2,
+		MaxIdleConns: 2,
+		MaxIdleTime:  time.Minute,
+	})
+	requireNoErr(t, err)
+	defer pool.Close()
+
+	const callers = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cctx, ccancel := context.WithTimeout(ctx, 5*time.Second)
+			defer ccancel()
+			var msg string
+			if err := pool.Call(cctx, "TestServer.Hello", strconv.Itoa(i), &msg); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("caller starved: %v", err)
+	}
+}

@@ -35,6 +35,11 @@ type PooledRpcClient struct {
 
 	sem chan struct{}
 
+	// idleSig закрывается при каждом возврате соединения в idle и тут же
+	// заменяется новым каналом: так ожидающий acquire узнаёт, что появилось
+	// готовое соединение, не дожидаясь idle-таймаута.
+	idleSig chan struct{}
+
 	// dialSem сериализует dial'ы, чтобы после падения бэкенда не открывать
 	// лавину соединений; nextDial — момент, раньше которого dial не пробуем.
 	dialSem      chan struct{}
@@ -95,6 +100,7 @@ func NewPooledRpcClient(address string, port int, cryptoKey []byte, opts ...Pool
 		logger:    logging.GetLogger("rpc2-pool"),
 		sem:       make(chan struct{}, valid.MaxConns),
 		dialSem:   make(chan struct{}, 1),
+		idleSig:   make(chan struct{}),
 	}, nil
 }
 
@@ -183,80 +189,92 @@ func (c *PooledRpcClient) callOnce(ctx context.Context, method string, args inte
 // acquire берёт idle-соединение (с учётом eviction по времени) либо dial'ит
 // под bounded semaphore. Семантически sem = число живых соединений: каждое
 // соединение (idle или active) удерживает ровно один слот sem.
+//
+// Ждать приходится две разные вещи: разрешение открыть новое соединение
+// (слот sem) и возврат уже открытого соединения в idle (idleSig). Без
+// второго сигнала вызовы сверх MaxConns стояли до истечения idle-таймаута,
+// хотя свободные соединения к этому моменту лежали в пуле.
 func (c *PooledRpcClient) acquire(ctx context.Context) (*poolConn, error) {
-	// 1. Пытаемся взять idle-соединение без блокировки semaphore (его слот
-	// уже удерживается — просто перемещаем idle→active).
-	c.mu.Lock()
-	for len(c.idle) > 0 {
-		pc := c.idle[len(c.idle)-1]
-		c.idle = c.idle[:len(c.idle)-1]
-		if c.expired(pc) {
-			c.mu.Unlock()
-			c.destroy(pc, true)
-			c.mu.Lock()
-			continue
+	for {
+		// 1. Idle-соединение отдаём сразу: его слот уже удерживается.
+		// Сигнал берём до проверки idle, иначе возврат соединения между
+		// проверкой и select остался бы незамеченным.
+		sig := c.idleSignal()
+		if pc := c.popIdle(); pc != nil {
+			return pc, nil
 		}
-		c.mu.Unlock()
+		if c.isClosed() {
+			return nil, ErrPoolClosed
+		}
+
+		// 2. Ждём слот на новое соединение, возврат соединения в idle или
+		// отмену.
+		atomic.AddInt32(&c.waits, 1)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-sig:
+			continue
+		case c.sem <- struct{}{}:
+		}
+
+		// 3. Пока ждали слот, в idle могло появиться соединение: оно дешевле
+		// нового dial, поэтому забираем его и возвращаем лишний слот.
+		if pc := c.popIdle(); pc != nil {
+			<-c.sem
+			return pc, nil
+		}
+		if c.isClosed() {
+			<-c.sem
+			return nil, ErrPoolClosed
+		}
+
+		// 4. Dial под гейтом backoff'а. Успешное соединение удерживает слот sem.
+		if err := c.beginDial(ctx); err != nil {
+			<-c.sem
+			return nil, err
+		}
+		atomic.AddInt32(&c.dials, 1)
+		pc, err := c.dial(ctx)
+		c.endDial(err)
+		if err != nil {
+			<-c.sem
+			atomic.AddInt32(&c.errors, 1)
+			return nil, err
+		}
+		atomic.AddInt32(&c.total, 1)
 		atomic.AddInt32(&c.active, 1)
 		return pc, nil
 	}
-	c.mu.Unlock()
+}
 
-	// 2. Семафор ограничивает максимум одновременных соединений.
-	atomic.AddInt32(&c.waits, 1)
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case c.sem <- struct{}{}:
-	}
-
-	// После получения слота ещё раз проверяем idle (кто-то мог вернуть).
-	// Слот, который мы взяли, нужен либо новому соединению (dial ниже), либо
-	// уже простому возврату: idle-соединение держит собственный слот.
-	c.mu.Lock()
-	if len(c.idle) > 0 {
+// popIdle снимает здоровое idle-соединение; протухшие закрывает по пути и
+// освобождает их слоты.
+func (c *PooledRpcClient) popIdle() *poolConn {
+	for {
+		c.mu.Lock()
+		if len(c.idle) == 0 {
+			c.mu.Unlock()
+			return nil
+		}
 		pc := c.idle[len(c.idle)-1]
 		c.idle = c.idle[:len(c.idle)-1]
-		if c.expired(pc) {
-			// Протухшее соединение: destroy освобождает его слот, а взятый
-			// слот остаётся за соединением, которое сейчас наберём. Раньше
-			// здесь освобождались оба, и пул терял слот на каждый такой
-			// случай — destroy в release потом навсегда вставал на пустом
-			// семафоре, подвешивая вызов уже после возврата из RPC.
-			c.mu.Unlock()
-			c.destroy(pc, true)
-			// fallthrough to dial (наш слот остаётся занятым)
-		} else {
-			c.mu.Unlock()
-			<-c.sem
-			atomic.AddInt32(&c.active, 1)
-			return pc, nil
-		}
-	} else {
 		c.mu.Unlock()
+		if c.expired(pc) {
+			c.destroy(pc, true)
+			continue
+		}
+		atomic.AddInt32(&c.active, 1)
+		return pc
 	}
+}
 
-	if c.isClosed() {
-		<-c.sem
-		return nil, ErrPoolClosed
-	}
-
-	// 3. Dial под гейтом backoff'а. Успешное соединение удерживает слот sem.
-	if err := c.beginDial(ctx); err != nil {
-		<-c.sem
-		return nil, err
-	}
-	atomic.AddInt32(&c.dials, 1)
-	pc, err := c.dial(ctx)
-	c.endDial(err)
-	if err != nil {
-		<-c.sem
-		atomic.AddInt32(&c.errors, 1)
-		return nil, err
-	}
-	atomic.AddInt32(&c.total, 1)
-	atomic.AddInt32(&c.active, 1)
-	return pc, nil
+// idleSignal возвращает канал, который закрывается, когда соединение
+// возвращается в idle; подписываться на него нужно до проверки idle.
+func (c *PooledRpcClient) idleSignal() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.idleSig
 }
 
 // release возвращает здоровое соединение в idle-пул. Слот sem удерживается
@@ -269,6 +287,9 @@ func (c *PooledRpcClient) release(pc *poolConn) {
 	closed := c.closed
 	if !closed && len(c.idle) < c.opts.MaxIdleConns && !c.expired(pc) {
 		c.idle = append(c.idle, pc)
+		// Будим тех, кто ждёт именно соединение, а не разрешение на dial.
+		close(c.idleSig)
+		c.idleSig = make(chan struct{})
 		c.mu.Unlock()
 		return
 	}
@@ -364,6 +385,8 @@ func (c *PooledRpcClient) Close() error {
 	c.closed = true
 	idle := c.idle
 	c.idle = nil
+	// Будим ожидающих: дальше они увидят закрытый пул и вернут ErrPoolClosed.
+	close(c.idleSig)
 	c.mu.Unlock()
 
 	var firstErr error
