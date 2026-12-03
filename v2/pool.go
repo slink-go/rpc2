@@ -211,20 +211,27 @@ func (c *PooledRpcClient) acquire(ctx context.Context) (*poolConn, error) {
 	}
 
 	// После получения слота ещё раз проверяем idle (кто-то мог вернуть).
-	// Idle-соединение само удерживает слот, поэтому отдаём только что взятый.
+	// Слот, который мы взяли, нужен либо новому соединению (dial ниже), либо
+	// уже простому возврату: idle-соединение держит собственный слот.
 	c.mu.Lock()
 	if len(c.idle) > 0 {
 		pc := c.idle[len(c.idle)-1]
 		c.idle = c.idle[:len(c.idle)-1]
-		c.mu.Unlock()
-		<-c.sem
 		if c.expired(pc) {
+			// Протухшее соединение: destroy освобождает его слот, а взятый
+			// слот остаётся за соединением, которое сейчас наберём. Раньше
+			// здесь освобождались оба, и пул терял слот на каждый такой
+			// случай — destroy в release потом навсегда вставал на пустом
+			// семафоре, подвешивая вызов уже после возврата из RPC.
+			c.mu.Unlock()
 			c.destroy(pc, true)
+			// fallthrough to dial (наш слот остаётся занятым)
 		} else {
+			c.mu.Unlock()
+			<-c.sem
 			atomic.AddInt32(&c.active, 1)
 			return pc, nil
 		}
-		// fallthrough to dial (переиспользуем ранее взятый слот)
 	} else {
 		c.mu.Unlock()
 	}
@@ -272,12 +279,21 @@ func (c *PooledRpcClient) release(pc *poolConn) {
 
 // destroy закрывает соединение и освобождает слот sem (discard=true —
 // соединение уничтожено из-за ошибки или превышения лимитов).
+//
+// Освобождение слота не блокирующее: если учёт уже разъехался, зависший
+// на пустом семафоре вызов подвесил бы воркер навсегда (destroy зовётся
+// после возврата из RPC, вне контекста с дедлайном). Лучше временно
+// превысить MaxConns и оставить след в логе, чем заклинить пул.
 func (c *PooledRpcClient) destroy(pc *poolConn, discard bool) {
 	_ = pc.close()
 	if discard {
 		atomic.AddInt32(&c.discards, 1)
 	}
-	<-c.sem
+	select {
+	case <-c.sem:
+	default:
+		c.logger.Warning("rpc2 pool %s:%d: semaphore accounting violated", c.address, c.port)
+	}
 }
 
 // discard закрывает повреждённое соединение и освобождает слот.

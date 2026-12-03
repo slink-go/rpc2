@@ -320,3 +320,51 @@ func TestPoolAppliesMiddlewares(t *testing.T) {
 		t.Fatalf("middleware calls = %d, want 1", got)
 	}
 }
+
+// TestPoolExpiredIdleKeepsSlotAccounting churns a tiny pool whose idle
+// connections expire almost immediately. Every call must finish inside its own
+// deadline and the semaphore must keep exactly one slot per live connection:
+// otherwise destroy blocks on an empty semaphore and the whole pool freezes.
+func TestPoolExpiredIdleKeepsSlotAccounting(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startServer(t, ctx, 12358, nil)
+
+	pool, err := NewPooledRpcClient("127.0.0.1", 12358, nil, PoolOptions{
+		MaxConns:     4,
+		MaxIdleConns: 4,
+		MaxIdleTime:  2 * time.Millisecond,
+	})
+	requireNoErr(t, err)
+	defer pool.Close()
+
+	const workers, perWorker = 8, 100
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				cctx, ccancel := context.WithTimeout(ctx, 15*time.Second)
+				var msg string
+				err := pool.Call(cctx, "TestServer.Hello", "x", &msg)
+				ccancel()
+				if err != nil {
+					t.Errorf("call %d: %v", j, err)
+					return
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+
+	pool.mu.Lock()
+	idle := len(pool.idle)
+	active := int(atomic.LoadInt32(&pool.active))
+	pool.mu.Unlock()
+	if got := len(pool.sem); got != idle+active {
+		t.Fatalf("semaphore holds %d slots, live connections = %d (idle %d + active %d)",
+			got, idle+active, idle, active)
+	}
+}
